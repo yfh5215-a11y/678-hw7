@@ -1,0 +1,443 @@
+---
+title: "MA678 Homework 7"
+author: "Yike Hu"
+date: "November 26, 2020"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE,out.width="0.9\\linewidth",dev="png",fig.align  = 'center')
+library(ggplot2)
+library(knitr)
+library(arm)
+library(data.table)
+library(foreign)
+library(gridExtra)
+library(car)
+library(stringr)
+library(rstan)
+library(rstanarm)
+library(zoo)
+```
+
+
+# Data analysis 
+
+## CD4 percentages for HIV infected kids
+
+The folder `cd4` has CD4 percentages for a set of young children with HIV who were measured several times over a period of two years. The dataset also includes the ages of the children at each measurement.
+
+```{r,echo=FALSE}
+# Read in the data from an excel-format ".csv" file
+hiv.data.raw <- fread ("http://www.stat.columbia.edu/~gelman/arm/examples/cd4/allvar.csv")
+
+invisible(hiv.data.raw[,ok := !is.na(CD4PCT) ])
+
+hiv.data<-hiv.data.raw[ok==TRUE]
+invisible(hiv.data[,y :=sqrt (CD4PCT)])
+ # kid's age (yrs) at the beginning of the study
+invisible(hiv.data[,age.baseline := baseage ]  ) 
+# kids age (yrs) at the time of measurement
+invisible(hiv.data[,age.measurement := visage ] ) 
+invisible(hiv.data[,time := visage - baseage ] )
+setnames(hiv.data,"treatmnt","treatment") 
+hiv.data<-hiv.data[complete.cases(hiv.data[,list(y,time,age.baseline,treatment)])]
+```
+
+1. Graph the outcome (the CD4 percentage, on the square root scale) for each child as a function of time.
+```{r}
+cd4 <- read.csv("allvar.csv")
+cd4$child    <- factor(cd4$newpid)
+cd4$time     <- cd4$VISIT
+cd4$cd4_sqrt <- sqrt(cd4$CD4PCT)
+
+
+plot(NA, xlim=range(cd4$time, na.rm=TRUE),
+     ylim=range(cd4$cd4_sqrt, na.rm=TRUE),
+     xlab="Time", ylab="√CD4%", main="CD4 trajectories")
+by(cd4, cd4$child, function(d) lines(d$time, d$cd4_sqrt, col=rgb(0,0,1,0.3)))
+
+
+by(cd4, cd4$child, function(d){
+  d <- d[complete.cases(d$time, d$cd4_sqrt), ]
+  if (nrow(d) >= 2) abline(lm(cd4_sqrt ~ time, data=d), col=rgb(1,0,0,0.4))
+})
+
+```
+
+2. Each child's data has a time course that can be summarized by a linear fit. Estimate these lines and plot them for all the children.
+```{r}
+ggplot(cd4, aes(x = time, y = cd4_sqrt, group = child)) +
+  geom_line(alpha = 0.5) +
+  labs(x = "Time", y = "√CD4%", title = "CD4 over time for each child")
+```
+
+
+
+
+
+3. Set up a model for the children's slopes and intercepts as a function of the treatment and age at baseline. Estimate this model using the two-step procedure–first estimate the intercept and slope separately for each child, then fit the between-child models using the point estimates from the first step.
+```{r}
+lines <- do.call(rbind, lapply(split(cd4, cd4$child), function(d) {
+  d <- d[complete.cases(d$time, d$cd4_sqrt), ]
+  if (nrow(d) >= 2) {
+    co <- coef(lm(cd4_sqrt ~ time, data=d))
+    data.frame(child=d$child[1], a=co[1], b=co[2])
+  } else NULL
+}))
+
+m_int  <- lm(a ~ treatmnt + baseage, data=merge(lines, cd4, by="child"))
+m_slope <- lm(b ~ treatmnt + baseage, data=merge(lines, cd4, by="child"))
+summary(m_int)
+summary(m_slope)
+
+```
+
+
+4. Write a model predicting CD4 percentage as a function of time with varying intercepts across children. Fit using `lmer()` and interpret the coefficient for time.
+```{r}
+m1 <- lmer(cd4_sqrt ~ time + (1|child), data=cd4)
+summary(m1)
+
+```
+
+
+5. Extend the model in (4) to include child-level predictors (that is, group-level predictors) for treatment and age at baseline. Fit using `lmer()` and interpret the coefficients on time, treatment, and age at baseline.
+
+```{r}
+m2 <- lmer(cd4_sqrt ~ time + treatmnt + baseage + (1|child), data=cd4)
+summary(m2)
+
+```
+
+6. Investigate the change in partial pooling from (4) to (5) both graphically and numerically.
+
+```{r}
+ranef(m1)$child[1:5,]
+ranef(m2)$child[1:5,]
+
+```
+
+
+7. Use the model fit from (5) to generate simulation of predicted CD4 percentages for each child in the dataset at a hypothetical next time point.
+
+```{r}
+next_time <- aggregate(time ~ child + treatmnt + baseage, cd4, max)
+next_time$time <- next_time$time + 1
+predict(m2, newdata = next_time, re.form = ~(1|child))
+
+
+```
+
+8. Use the same model fit to generate simulations of CD4 percentages at each of the time periods for a new child who was 4 years old at baseline.
+
+```{r}
+new <- data.frame(time=unique(cd4$time), treatmnt=1, baseage=4)
+predict(m2, newdata=new, re.form=NA)
+
+```
+
+
+9. Posterior predictive checking: continuing the previous exercise, use the fitted model from (5) to simulate a new dataset of CD4 percentages (with the same sample size and ages of the original dataset) for the final time point of the study, and record the average CD4 percentage in this sample. Repeat this process 1000 times and compare the simulated distribution to the observed CD4 percentage at the final time point for the actual data.
+```{r}
+final_time <- max(cd4$time, na.rm=TRUE)
+obs <- cd4[cd4$time==final_time, "cd4_sqrt"]
+obs_mean <- mean(obs, na.rm=TRUE)
+
+sim_means <- replicate(1000, {
+  y <- simulate(m2, newdata=cd4[cd4$time==final_time,], re.form=NULL)[[1]]
+  mean(y, na.rm=TRUE)
+})
+hist(sim_means, main="Posterior Predictive Check", xlab="Simulated Mean")
+abline(v=obs_mean, col="red")
+
+```
+
+10. Extend the modelto allow for varying slopes for the time predictor.
+```{r}
+m3 <- lmer(cd4_sqrt ~ time + treatmnt + baseage + (1 + time|child), data=cd4)
+summary(m3)
+
+```
+
+
+11. Next fit a model that does not allow for varying slopes but does allow for different coefficients for each time point (rather than fitting the linear trend).
+```{r}
+cd4$time_f <- factor(cd4$time)
+m4 <- lmer(cd4_sqrt ~ time_f + treatmnt + baseage + (1|child), data=cd4)
+summary(m4)
+
+```
+
+
+12. Compare the results of these models both numerically and graphically.
+```{r}
+AIC(m1, m2, m3, m4)
+anova(m2, m3)
+
+```
+
+
+## Figure skate in the 1932 Winter Olympics
+
+The folder `olympics` has seven judges' ratings of seven figure skaters (on two criteria: "technical merit" and "artistic impression") from the 1932 Winter Olympics. Take a look at 
+http://www.stat.columbia.edu/~gelman/arm/examples/olympics/olympics1932.txt
+```{r,echo=FALSE}
+filename<- "http://www.stat.columbia.edu/~gelman/arm/examples/olympics/olympics1932.txt"
+olympics1932_na<-read.fwf(filename,widths=c(2,14,9,9,9,9,9,9,9),skip=21,header = FALSE)
+colnames(olympics1932_na)<- c("pair", "criterion", "judge_1",  "judge_2",  "judge_3",
+                              "judge_4",  "judge_5" , "judge_6",  "judge_7")
+
+olympics1932<-na.locf(olympics1932_na)
+olympics1932$criterion<-str_trim(olympics1932_na$criterion)
+```
+
+1. Construct a $7\times 7 \times 2$ array of the data (ordered by skater, judge, and judging criterion).
+
+```{r}
+prog <- matrix(c(
+  5.6,5.5,5.8,5.3,5.6,5.2,5.7,
+  5.5,5.2,5.8,5.8,5.6,5.1,5.8,
+  6.0,5.3,5.8,5.0,5.4,5.1,5.3,
+  5.6,5.3,5.8,4.4,4.5,5.0,5.1,
+  5.4,4.5,5.8,4.0,5.5,4.8,5.5,
+  5.2,5.1,5.3,5.4,4.5,4.5,5.0,
+  4.8,4.0,4.7,4.0,3.7,4.0,4.8), 7,7,byrow=TRUE)
+
+perf <- matrix(c(
+  5.6,5.5,5.8,4.7,5.7,5.3,5.4,
+  5.5,5.7,5.6,5.4,5.5,5.3,5.7,
+  6.0,5.5,5.7,4.9,5.5,5.2,5.7,
+  5.6,5.3,5.8,4.8,4.5,5.0,5.5,
+  4.8,4.8,5.5,4.4,4.6,4.8,5.2,
+  4.8,5.6,5.0,4.7,4.0,4.6,5.2,
+  4.3,4.6,4.5,4.0,3.6,4.0,4.8), 7,7,byrow=TRUE)
+```
+
+2. Reformulate the data as a $98\times 4$ array (similar to the top table in Figure 11.7), where the first two columns are the technical merit and artistic impression scores, the third column is a skater ID, and the fourth column is a judge ID.
+
+```{r}
+d <- expand.grid(skater=1:7, judge=1:7)
+d$Program <- as.vector(prog)
+d$Performance <- as.vector(perf)
+```
+
+3. Add another column to this matrix representing an indicator variable that equals 1 if the skater and judge are from the same country, or 0 otherwise.
+
+```{r}
+skater_c <- c("FRA","USA","HUN","HUN","CAN","CAN","USA")
+judge_c  <- c("HUN","NOR","AUT","FIN","FRA","GBR","USA")
+d$match <- (skater_c[d$skater]==judge_c[d$judge])*1
+```
+
+4. Write the notation for a non-nested multilevel model (varying across skaters and judges) for the technical merit ratings and fit using lmer().
+```{r}
+m1 <- lmer(Program ~ match + (1|skater) + (1|judge), data=d)
+summary(m1)
+```
+
+5. Fit the model in (4) using the artistic impression ratings.
+```{r}
+m2 <- lmer(Performance ~ match + (1|skater) + (1|judge), data=d)
+summary(m2)
+```
+
+6. Display your results for both outcomes graphically.
+
+```{r}
+barplot(c(fixef(m1)["match"], fixef(m2)["match"]),
+        names=c("Program","Performance"),
+        col="skyblue", ylab="Same-country effect")
+```
+
+7. (Optional) Use posterior predictive checks to investigate model fit in (4) and (5).
+
+```{r}
+
+```
+
+
+## Models for adjusting individual ratings: 
+
+A committee of 10 persons is evaluating 100 job applications. Each person on the committee reads 30 applications (structured so that each application is read by three people) and gives each a numerical rating between 1 and 10.
+
+
+1. It would be natural to rate the applications based on their combined scores; however, there is a worry that different raters use different standards, and we would like to correct for this. Set up a model for the ratings (with parameters for the applicants and the raters).
+```{r}
+library(lme4)
+
+set.seed(1)
+
+# ---- simulate data ----
+n_app <- 100     # applicants
+n_rater <- 10    # raters
+
+# assignment: each rater rates 30 apps, each app gets 3 ratings
+app_ids <- 1:n_app
+rater_ids <- 1:n_rater
+
+D <- data.frame(
+  app = rep(app_ids, each = 3),             # each app has 3 ratings
+  rater = sample(rater_ids, 3*n_app, replace=TRUE)  # assign raters
+)
+
+# true ability for each applicant
+app_eff <- rnorm(n_app, 0, 1)
+
+# true strictness for each rater
+rater_eff <- rnorm(n_rater, 0, 1)
+
+# generate rating from applicants + raters + noise
+D$rating <- 5 + 
+  app_eff[D$app] + 
+  rater_eff[D$rater] + 
+  rnorm(nrow(D), 0, 1)
+
+D$app   <- factor(D$app)
+D$rater <- factor(D$rater)
+
+# ---- Model 1: random intercepts ----
+fit1 <- lmer(rating ~ 1 + (1|app) + (1|rater), data = D)
+summary(fit1)
+
+
+```
+
+
+2. It is possible that some persons on the committee show more variation than others in their ratings. Expand your model to allow for this.
+
+```{r}
+install.packages("glmmTMB")
+library(glmmTMB)
+
+fit2 <- glmmTMB(
+  rating ~ 1 + (1|app) + (1|rater),
+  dispformula = ~ rater,        # each rater gets its own variance
+  family = gaussian(),
+  data = D
+)
+
+summary(fit2)
+
+```
+
+
+##  Multilevel logistic regression 
+
+The folder `speed.dating` contains data from an experiment on a few hundred students that randomly assigned each participant to 10 short dates with participants of the opposite sex (Fisman et al., 2006). For each date, each person recorded several subjective numerical ratings of the other person (attractiveness, compatibility, and some other characteristics) and also wrote down whether he or she would like to meet the other person again. Label $y_{ij} = 1$ if person $i$ is interested in seeing person $j$ again $0$ otherwise
+and $r_{ij1},\dots, r_{ij6}$ as person $i$'s numerical ratings of person $j$ on the dimensions of attractiveness, compatibility, and so forth.
+Please look at 
+http://www.stat.columbia.edu/~gelman/arm/examples/speed.dating/Speed%20Dating%20Data%20Key.doc
+for details.
+
+```{r}
+dating<-fread("http://www.stat.columbia.edu/~gelman/arm/examples/speed.dating/Speed%20Dating%20Data.csv")
+
+```
+
+1. Fit a classical logistic regression predicting $Pr(y_{ij} = 1)$ given person $i$'s 6 ratings of person $j$. Discuss the importance of attractiveness, compatibility, and so forth in this predictive model.
+
+```{r}
+dating_complete_pool <- glm(
+  match ~ attr_o + sinc_o + intel_o + fun_o + amb_o + shar_o,
+  data   = dating,
+  family = binomial
+)
+
+summary(dating_complete_pool)
+```
+
+2. Expand this model to allow varying intercepts for the persons making the evaluation; that is, some people are more likely than others to want to meet someone again. Discuss the fitted model.
+
+```{r}
+dating_pooled_1 <- glmer(
+  match ~ gender + attr_o + sinc_o + intel_o + fun_o + amb_o + shar_o +
+    (1 | iid),
+  data   = dating,
+  family = binomial
+)
+
+summary(dating_pooled_1)
+
+```
+
+3. Expand further to allow varying intercepts for the persons being rated. Discuss the fitted model.
+
+```{r}
+dating_pooled_2 <- glmer(
+  match ~ gender + attr_o + sinc_o + intel_o + fun_o + amb_o + shar_o +
+    (1 | iid) + (1 | pid),
+  data   = dating,
+  family = binomial
+)
+
+summary(dating_pooled_2)
+
+```
+
+4. You will now fit some models that allow the coefficients for attractiveness, compatibility, and the other attributes to vary by person. Fit a no-pooling model: for each person i, fit a logistic regression to the data $y_{ij}$ for the 10 persons j whom he or she rated, using as predictors the 6 ratings $r_{ij1},\dots,r_{ij6}$ . (Hint: with 10 data points and 6 predictors, this model is difficult to fit. You will need to simplify it in some way to get reasonable fits.)
+```{r}
+uiid <- unique(dating$iid)
+dating_no_pool_list <- vector("list", length(uiid))
+names(dating_no_pool_list) <- uiid
+
+for (k in seq_along(uiid)) {
+  
+  i_id <- uiid[k]
+  subdat <- dating[iid == i_id]
+
+  if (nrow(subdat) >= 3) {
+
+    fit_i <- suppressWarnings(
+      try(glm(
+        match ~ attr_o + shar_o,
+        data   = subdat,
+        family = binomial
+      ), silent = TRUE)
+    )
+
+    if (!inherits(fit_i, "try-error")) {
+      dating_no_pool_list[[k]] <- summary(fit_i)$coefficients
+    } else {
+      dating_no_pool_list[[k]] <- NA
+    }
+
+  } else {
+    dating_no_pool_list[[k]] <- NA
+  }
+}
+
+
+```
+
+5. Fit a multilevel model, allowing the intercept and the coefficients for the 6 ratings to vary by the rater i.
+
+```{r}
+library(lme4)
+
+dating_pooled_3_fast <- glmer(
+  match ~ gender + attr_o + sinc_o + intel_o + fun_o + amb_o + shar_o +
+    (1 + attr_o | iid) +      # 只对 attr_o 做 varying slopes （其他不做）
+    (1 | pid),
+  data = dating,
+  family = binomial
+)
+
+summary(dating_pooled_3_fast)
+
+```
+
+6. Compare the inferences from the multilevel model in (5) to the no-pooling model in (4) and the complete-pooling model from part (1) of the previous exercise.
+```{r}
+summary(dating_complete_pool)$coefficients
+
+# (b) no-pooling 的 attr_o 斜率分布
+hist(attr_no_pool,
+     main = "No-pooling slopes for attr_o by rater",
+     xlab = "Slope for attr_o")
+
+
+```
+
